@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PrivChat</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="auth-screen" class="screen auth-screen">
+      <div class="auth-card">
+        <h1>PrivChat</h1>
+        <p class="muted">Private realtime chat with browser-side encryption.</p>
+
+        <div class="tabs">
+          <button id="tab-login" class="tab active" type="button">Login</button>
+          <button id="tab-register" class="tab" type="button">Create Account</button>
+        </div>
+
+        <form id="auth-form" class="auth-form">
+          <label>
+            Username
+            <input id="username" type="text" autocomplete="username" required />
+          </label>
+          <label>
+            Password
+            <input id="password" type="password" autocomplete="current-password" required />
+          </label>
+          <button id="auth-submit" type="submit" class="primary full">Login</button>
+        </form>
+
+        <p id="auth-status" class="status">Ready.</p>
+      </div>
+    </div>
+
+    <div id="chat-screen" class="screen chat-screen hidden">
+      <aside class="sidebar">
+        <div class="me-card">
+          <p class="chip">You</p>
+          <h2 id="me-name">-</h2>
+          <button id="logout-btn" class="ghost" type="button">Logout</button>
+        </div>
+
+        <div class="online-head">
+          <h3>Online Users</h3>
+          <span id="online-count">0</span>
+        </div>
+        <div id="contacts" class="contacts"></div>
+      </aside>
+
+      <main class="chat-panel">
+        <header class="chat-header">
+          <h2 id="chat-with">Select someone online</h2>
+          <p class="muted">Messages are end-to-end encrypted in your browser.</p>
+        </header>
+
+        <section id="messages" class="messages"></section>
+
+        <form id="message-form" class="composer">
+          <input
+            id="message-input"
+            type="text"
+            placeholder="Type a private message..."
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="primary">Send</button>
+        </form>
+      </main>
+    </div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

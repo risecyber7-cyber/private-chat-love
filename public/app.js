@@ -6,7 +6,12 @@ const state = {
   activeUserId: null,
   socket: null,
   keyPair: null,
-  chats: new Map()
+  chats: new Map(),
+  realtimeMode: "unknown",
+  pollTimer: null,
+  pollInFlight: false,
+  lastMessageSince: "",
+  seenMessageIds: new Set()
 };
 
 const el = {
@@ -100,14 +105,30 @@ async function api(path, options = {}) {
   if (state.token) {
     headers.Authorization = `Bearer ${state.token}`;
   }
+
   const response = await fetch(path, {
     ...options,
     headers
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || "Request failed.");
+
+  const rawText = await response.text();
+  let data = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch (_error) {
+      data = { raw: rawText };
+    }
   }
+
+  if (!response.ok) {
+    const message =
+      data.error ||
+      (typeof data.raw === "string" && data.raw.slice(0, 140)) ||
+      `Request failed (${response.status})`;
+    throw new Error(message);
+  }
+
   return data;
 }
 
@@ -209,6 +230,43 @@ async function decryptIncoming(encrypted) {
   return textDecoder.decode(plainBuffer);
 }
 
+async function handleIncomingPacket(packet) {
+  const packetId = packet && packet.id ? String(packet.id) : "";
+  if (packetId) {
+    if (state.seenMessageIds.has(packetId)) {
+      return;
+    }
+    state.seenMessageIds.add(packetId);
+  }
+
+  const sentAt = packet && packet.sentAt ? packet.sentAt : new Date().toISOString();
+  if (!state.lastMessageSince || new Date(sentAt) > new Date(state.lastMessageSince)) {
+    state.lastMessageSince = sentAt;
+  }
+
+  try {
+    const plain = await decryptIncoming(packet.encrypted);
+    addMessage(packet.fromUserId, {
+      mine: false,
+      text: plain,
+      sentAt
+    });
+  } catch (_error) {
+    addMessage(packet.fromUserId, {
+      mine: false,
+      text: "[Could not decrypt this message]",
+      sentAt
+    });
+  }
+
+  if (!state.activeUserId) {
+    state.activeUserId = packet.fromUserId;
+  }
+
+  renderContacts();
+  renderMessages();
+}
+
 function renderContacts() {
   el.contacts.textContent = "";
   const contacts = state.onlineUsers.filter((u) => u.id !== state.me.id);
@@ -300,12 +358,59 @@ function disconnectSocket() {
   }
 }
 
+function stopPollingMode() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+async function pollSync() {
+  if (!state.me || !state.token || state.pollInFlight) {
+    return;
+  }
+
+  state.pollInFlight = true;
+  try {
+    await api("/api/presence", { method: "POST" });
+
+    const [onlinePayload, messagePayload] = await Promise.all([
+      api("/api/online-users"),
+      api(`/api/messages?since=${encodeURIComponent(state.lastMessageSince)}`)
+    ]);
+
+    state.onlineUsers = Array.isArray(onlinePayload.users) ? onlinePayload.users : [];
+    renderContacts();
+    renderMessages();
+
+    const packets = Array.isArray(messagePayload.messages) ? messagePayload.messages : [];
+    for (const packet of packets) {
+      await handleIncomingPacket(packet);
+    }
+  } catch (error) {
+    console.error("poll error", error);
+  } finally {
+    state.pollInFlight = false;
+  }
+}
+
+function startPollingMode() {
+  disconnectSocket();
+  state.realtimeMode = "polling";
+  stopPollingMode();
+  pollSync();
+  state.pollTimer = setInterval(pollSync, 2500);
+}
+
 function logout() {
   disconnectSocket();
+  stopPollingMode();
   state.token = "";
   state.me = null;
   state.activeUserId = null;
   state.onlineUsers = [];
+  state.lastMessageSince = "";
+  state.seenMessageIds.clear();
   localStorage.removeItem("chat_token");
   setScreens(false);
   switchMode("login");
@@ -322,15 +427,27 @@ async function postPublicKey() {
 }
 
 function setupSocket() {
-  const socket = io({
+  if (typeof window.io !== "function") {
+    startPollingMode();
+    return;
+  }
+
+  const socket = window.io({
     auth: {
       token: state.token
-    }
+    },
+    transports: ["websocket", "polling"]
+  });
+
+  socket.on("connect", () => {
+    state.realtimeMode = "socket";
+    stopPollingMode();
   });
 
   socket.on("connect_error", () => {
-    alert("Socket connection failed. Try login again.");
-    logout();
+    // On platforms where WebSocket is unavailable (for example serverless-only deployment),
+    // keep the app usable with HTTP polling.
+    startPollingMode();
   });
 
   socket.on("online-users", (users) => {
@@ -346,35 +463,7 @@ function setupSocket() {
   });
 
   socket.on("direct-message", async (packet) => {
-    const active = state.onlineUsers.find((u) => u.id === packet.fromUserId);
-    try {
-      const plain = await decryptIncoming(packet.encrypted);
-      addMessage(packet.fromUserId, {
-        mine: false,
-        text: plain,
-        sentAt: packet.sentAt
-      });
-      if (!state.activeUserId) {
-        state.activeUserId = packet.fromUserId;
-      }
-      renderContacts();
-      renderMessages();
-    } catch (_error) {
-      addMessage(packet.fromUserId, {
-        mine: false,
-        text: "[Could not decrypt this message]",
-        sentAt: packet.sentAt
-      });
-      if (!state.activeUserId) {
-        state.activeUserId = packet.fromUserId;
-      }
-      renderContacts();
-      renderMessages();
-    }
-
-    if (!active) {
-      renderContacts();
-    }
+    await handleIncomingPacket(packet);
   });
 
   state.socket = socket;
@@ -392,6 +481,10 @@ async function bootAuthenticatedSession() {
   renderContacts();
   renderMessages();
   setupSocket();
+
+  if (state.realtimeMode !== "socket") {
+    startPollingMode();
+  }
 }
 
 async function submitAuth(event) {
@@ -422,6 +515,30 @@ async function submitAuth(event) {
   }
 }
 
+function emitSocketMessage(toUserId, encrypted) {
+  return new Promise((resolve, reject) => {
+    if (!state.socket || !state.socket.connected) {
+      reject(new Error("Socket unavailable"));
+      return;
+    }
+
+    state.socket.emit(
+      "direct-message",
+      {
+        toUserId,
+        encrypted
+      },
+      (ack) => {
+        if (!ack || !ack.ok) {
+          reject(new Error((ack && ack.error) || "Message send failed."));
+          return;
+        }
+        resolve(ack);
+      }
+    );
+  });
+}
+
 async function sendMessage(event) {
   event.preventDefault();
   const input = el.messageInput.value.trim();
@@ -442,29 +559,30 @@ async function sendMessage(event) {
 
   try {
     const encrypted = await encryptForRecipient(input, contact.publicKey);
-    state.socket.emit(
-      "direct-message",
-      {
-        toUserId: contact.id,
-        encrypted
-      },
-      (ack) => {
-        if (!ack || !ack.ok) {
-          alert((ack && ack.error) || "Message send failed.");
-          return;
-        }
-        addMessage(contact.id, {
-          mine: true,
-          text: input,
-          sentAt: ack.sentAt || new Date().toISOString()
-        });
-        renderMessages();
-      }
-    );
+    let ack;
 
+    if (state.socket && state.socket.connected) {
+      ack = await emitSocketMessage(contact.id, encrypted);
+    } else {
+      ack = await api("/api/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          toUserId: contact.id,
+          encrypted
+        })
+      });
+    }
+
+    addMessage(contact.id, {
+      mine: true,
+      text: input,
+      sentAt: ack.sentAt || new Date().toISOString()
+    });
+    renderMessages();
     el.messageInput.value = "";
-  } catch (_error) {
-    alert("Encryption failed.");
+  } catch (error) {
+    alert(error.message || "Encryption or send failed.");
   }
 }
 
@@ -475,7 +593,8 @@ el.logoutBtn.addEventListener("click", logout);
 el.messageForm.addEventListener("submit", sendMessage);
 
 if (state.token) {
-  bootAuthenticatedSession().catch(() => {
+  bootAuthenticatedSession().catch((error) => {
+    console.error(error);
     logout();
   });
 } else {

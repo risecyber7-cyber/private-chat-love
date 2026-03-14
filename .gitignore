@@ -1,6 +1,8 @@
 node_modules/
 *.log
 data/users.json
+data/*.json
+public/data/*.json
 
 __pycache__/
 *.pyc
